@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -40,12 +41,31 @@ func WithStaticEnabled(enabled bool) HTTPServerOption {
 	}
 }
 
+// WithTraceSkipPaths configures request paths that suppress info-level request
+// start/completion trace logs while still emitting slow-request warnings.
+func WithTraceSkipPaths(paths ...string) HTTPServerOption {
+	return func(s *httpServer) {
+		if len(paths) == 0 {
+			return
+		}
+		if s.traceSkipPaths == nil {
+			s.traceSkipPaths = make(map[string]struct{}, len(paths))
+		}
+		for _, p := range paths {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				s.traceSkipPaths[trimmed] = struct{}{}
+			}
+		}
+	}
+}
+
 type httpServer struct {
 	listenAddr       string
 	routeRegistry    RouteRegistry
 	middlewareChains MiddleWareChains
 	staticOptions    *StaticOptions
 	enableStatic     bool
+	traceSkipPaths   map[string]struct{}
 	serverLock       sync.Mutex
 	server           *http.Server
 }
@@ -62,7 +82,7 @@ func NewHTTPServer(opts ...HTTPServerOption) HTTPServer {
 		opt(svr)
 	}
 
-	svr.Use(&logger{})
+	svr.Use(&logger{skipPaths: svr.traceSkipPaths})
 	svr.Use(&recovery{})
 
 	if svr.enableStatic {

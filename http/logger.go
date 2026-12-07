@@ -8,16 +8,16 @@ import (
 )
 
 type logger struct {
-	serialNo int64
+	serialNo  int64
+	skipPaths map[string]struct{}
 }
 
-func isOperationalProbePath(path string) bool {
-	switch path {
-	case "/health/live", "/health/ready", "/metrics", "/metrics/json":
-		return true
-	default:
+func (s *logger) shouldSkipTrace(path string) bool {
+	if len(s.skipPaths) == 0 {
 		return false
 	}
+	_, ok := s.skipPaths[path]
+	return ok
 }
 
 func (s *logger) MiddleWareHandle(ctx RequestContext, res http.ResponseWriter, req *http.Request) {
@@ -32,7 +32,7 @@ func (s *logger) MiddleWareHandle(ctx RequestContext, res http.ResponseWriter, r
 	}
 
 	curSerial := atomic.AddInt64(&s.serialNo, 1)
-	traceEnabled := EnableTrace() && !isOperationalProbePath(req.URL.Path)
+	traceEnabled := EnableTrace() && !s.shouldSkipTrace(req.URL.Path)
 	if traceEnabled {
 		slog.Info("request started", "serial", curSerial, "method", req.Method, "path", req.URL.Path, "addr", addr)
 	}

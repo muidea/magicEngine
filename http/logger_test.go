@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestLoggerSkipsTraceForOperationalProbePaths(t *testing.T) {
+func TestLoggerTraceSkipPathsOptionAndDefaultBehavior(t *testing.T) {
 	origLogger := slog.Default()
 	origTrace := enableTrace
 	origThreshold := elapseThreshold
@@ -26,33 +26,46 @@ func TestLoggerSkipsTraceForOperationalProbePaths(t *testing.T) {
 	enableTrace = true
 	elapseThreshold = 10 * time.Second
 
-	mw := &logger{}
-	runReq := func(path string, sleep time.Duration) {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		rec := httptest.NewRecorder()
-		rw := NewResponseWriter(rec)
-		rctx := NewRequestContext([]MiddleWareHandleFunc{
-			mw.MiddleWareHandle,
-			func(_ RequestContext, res http.ResponseWriter, _ *http.Request) {
-				if sleep > 0 {
-					time.Sleep(sleep)
-				}
-				res.WriteHeader(http.StatusOK)
-			},
-		}, nil, context.Background(), rw, req)
-		rctx.Run()
+	var handlerSleep time.Duration
+	router := NewRouteRegistry()
+	for _, p := range []string{"/health/live", "/health/ready", "/metrics", "/metrics/json", "/api/v1/test"} {
+		router.AddHandler(p, GET, func(_ context.Context, res http.ResponseWriter, _ *http.Request) {
+			if handlerSleep > 0 {
+				time.Sleep(handlerSleep)
+			}
+			res.WriteHeader(http.StatusOK)
+		})
 	}
 
-	runReq("/health/ready", 0)
-	runReq("/health/live", 0)
-	runReq("/metrics", 0)
-	runReq("/metrics/json", 0)
+	runReq := func(srv *httpServer, path string, sleep time.Duration) {
+		handlerSleep = sleep
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+	}
+
+	// Default server does not hardcode application/platform probe paths.
+	defaultSrv := NewHTTPServer().(*httpServer)
+	defaultSrv.Bind(router)
+	runReq(defaultSrv, "/health/ready", 0)
+	if !strings.Contains(buf.String(), "request started") || !strings.Contains(buf.String(), "request completed") {
+		t.Fatalf("default server should log trace access for unregistered skip path: %s", buf.String())
+	}
+
+	// Configured skip paths suppress Info trace logs while keeping slow request warnings.
+	buf.Reset()
+	configuredSrv := NewHTTPServer(WithTraceSkipPaths("/health/live", "/health/ready", "/metrics", "/metrics/json")).(*httpServer)
+	configuredSrv.Bind(router)
+	runReq(configuredSrv, "/health/ready", 0)
+	runReq(configuredSrv, "/health/live", 0)
+	runReq(configuredSrv, "/metrics", 0)
+	runReq(configuredSrv, "/metrics/json", 0)
 	if strings.Contains(buf.String(), "request started") || strings.Contains(buf.String(), "request completed") {
-		t.Fatalf("probe paths emitted trace access logs: %s", buf.String())
+		t.Fatalf("configured skip paths emitted trace access logs: %s", buf.String())
 	}
 
 	buf.Reset()
-	runReq("/api/v1/test", 0)
+	runReq(configuredSrv, "/api/v1/test", 0)
 	out := buf.String()
 	if !strings.Contains(out, "request started") || !strings.Contains(out, "request completed") {
 		t.Fatalf("normal path did not emit trace access logs: %s", out)
@@ -60,12 +73,12 @@ func TestLoggerSkipsTraceForOperationalProbePaths(t *testing.T) {
 
 	buf.Reset()
 	elapseThreshold = time.Millisecond
-	runReq("/health/ready", 5*time.Millisecond)
+	runReq(configuredSrv, "/health/ready", 5*time.Millisecond)
 	out = buf.String()
 	if strings.Contains(out, "request started") || strings.Contains(out, "request completed") {
-		t.Fatalf("slow probe path should not emit trace info logs: %s", out)
+		t.Fatalf("slow skip path should not emit trace info logs: %s", out)
 	}
 	if !strings.Contains(out, "slow request") {
-		t.Fatalf("slow probe path did not emit slow request warning: %s", out)
+		t.Fatalf("slow skip path did not emit slow request warning: %s", out)
 	}
 }
