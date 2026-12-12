@@ -165,3 +165,13 @@ func TestProxyHTTPRejectsIllegalTarget(t *testing.T) {
 		t.Fatal("expected parse error")
 	}
 }
+
+func TestSharedProxyTransportHasHighIdlePerHostLimit(t *testing.T) {
+	if defaultProxyTransport == nil || defaultProxyTransport.MaxIdleConnsPerHost < 64 || defaultProxyTransport.MaxIdleConns < 256 {
+		t.Fatalf("unexpected defaultProxyTransport limits: %+v", defaultProxyTransport)
+	}
+	route := CreateProxyRoute("/proxy", http.MethodGet, "https://backend.example/target", true).(*proxyRoute)
+	if route.proxy == nil || route.proxy.Transport != defaultProxyTransport {
+		t.Fatalf("expected CreateProxyRoute to attach defaultProxyTransport, got %T", route.proxy.Transport)
+	}
+}

@@ -3,11 +3,49 @@ package http
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 )
+
+var (
+	initialDefaultTransport = http.DefaultTransport
+	defaultProxyTransport   = newHighConcurrencyProxyTransport()
+)
+
+func newHighConcurrencyProxyTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = 256
+		cloned.MaxIdleConnsPerHost = 64
+		cloned.IdleConnTimeout = 90 * time.Second
+		cloned.ForceAttemptHTTP2 = true
+		return cloned
+	}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func sharedProxyTransport() http.RoundTripper {
+	if http.DefaultTransport != initialDefaultTransport && http.DefaultTransport != nil {
+		return http.DefaultTransport
+	}
+	return defaultProxyTransport
+}
 
 type ProxyErrorHandler func(http.ResponseWriter, *http.Request, error)
 
@@ -25,7 +63,10 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 		}
 		req.URL.RawQuery = reqQuery.Encode()
 	}
-	return &httputil.ReverseProxy{Director: director}
+	return &httputil.ReverseProxy{
+		Director:  director,
+		Transport: sharedProxyTransport(),
+	}
 }
 
 // proxyRoute 表示一个代理路由，用于将请求转发到目标URL
@@ -111,6 +152,7 @@ func ProxyHTTP(res http.ResponseWriter, req *http.Request, targetURL string, err
 	}
 
 	proxy := &httputil.ReverseProxy{
+		Transport: sharedProxyTransport(),
 		Director: func(proxyReq *http.Request) {
 			proxyReq.URL.Scheme = target.Scheme
 			proxyReq.URL.Host = target.Host
@@ -167,6 +209,7 @@ func CreateProxyRoute(uriPattern, method, targetURL string, rewriteURL bool) Rou
 
 	if rewriteURL {
 		route.proxy = &httputil.ReverseProxy{
+			Transport: sharedProxyTransport(),
 			Director: func(req *http.Request) {
 				target := route.applyTarget(req)
 				req.URL.Scheme = target.Scheme
@@ -180,6 +223,7 @@ func CreateProxyRoute(uriPattern, method, targetURL string, rewriteURL bool) Rou
 	}
 
 	route.proxy = &httputil.ReverseProxy{
+		Transport: sharedProxyTransport(),
 		Director: func(req *http.Request) {
 			target := *targetURI
 			dynamicTAG := req.Header.Get(DynamicTag)
