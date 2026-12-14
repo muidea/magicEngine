@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // 基本HTTP行为定义
@@ -121,9 +122,15 @@ func (s *PatternFilter) Match(uriPath string) bool {
 // 路由对象
 type routeItem struct {
 	versionPrefix  string
+	fullPattern    string
+	isLiteral      bool
 	route          Route
 	middlewareList []MiddleWareHandler
 	patternFilter  *PatternFilter
+}
+
+func isLiteralRoutePattern(pattern string) bool {
+	return pattern != "" && !strings.ContainsAny(pattern, ":*?+()[]{}^$|\\.")
 }
 
 func (s *routeItem) equalRoute(versionPrefix string, rt Route) bool {
@@ -153,6 +160,8 @@ func newRouteItem(versionPrefix string, rt Route, filters ...MiddleWareHandler) 
 	if versionPrefix != "" {
 		rtPattern = fmt.Sprintf("%s%s", versionPrefix, rtPattern)
 	}
+	item.fullPattern = rtPattern
+	item.isLiteral = isLiteralRoutePattern(rtPattern)
 	item.patternFilter = NewPatternFilter(rtPattern)
 
 	// log.Infof("[%s]:%s", rt.Method(), rtPattern)
@@ -162,15 +171,96 @@ func newRouteItem(versionPrefix string, rt Route, filters ...MiddleWareHandler) 
 
 type routeItemSlice []*routeItem
 
+type methodRouteTable struct {
+	exact map[string]*routeItem
+	items routeItemSlice
+}
+
 type routeRegistry struct {
 	currentApiVersion string
 	routes            map[string]*routeItemSlice
+	snapshot          atomic.Pointer[map[string]*methodRouteTable]
 	routesLock        sync.RWMutex
 }
 
 // NewRouteRegistry 新建Route registry
 func NewRouteRegistry() RouteRegistry {
-	return &routeRegistry{routes: make(map[string]*routeItemSlice)}
+	reg := &routeRegistry{routes: make(map[string]*routeItemSlice)}
+	empty := make(map[string]*methodRouteTable)
+	reg.snapshot.Store(&empty)
+	return reg
+}
+
+func matchedByEarlierRoute(earlier routeItemSlice, path string) bool {
+	for _, item := range earlier {
+		if item.match(path) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIUpper(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *routeRegistry) rebuildMethodSnapshotLocked(method string) {
+	prevSnap := s.snapshot.Load()
+	snap := make(map[string]*methodRouteTable, len(s.routes)+1)
+	if prevSnap != nil {
+		for k, v := range *prevSnap {
+			snap[k] = v
+		}
+	}
+	routeSlice := s.routes[method]
+	if routeSlice == nil || len(*routeSlice) == 0 {
+		delete(snap, method)
+		s.snapshot.Store(&snap)
+		return
+	}
+	items := append(routeItemSlice(nil), *routeSlice...)
+	exact := make(map[string]*routeItem, len(items)*2)
+	nonLiterals := make(routeItemSlice, 0, len(items))
+	var trailingSlashLiterals routeItemSlice
+	for _, item := range items {
+		if !item.isLiteral {
+			nonLiterals = append(nonLiterals, item)
+			continue
+		}
+		candidates := [2]string{item.fullPattern, ""}
+		count := 1
+		if !strings.HasSuffix(item.fullPattern, "/") {
+			candidates[1] = item.fullPattern + "/"
+			count = 2
+		}
+		for _, cand := range candidates[:count] {
+			if _, exists := exact[cand]; exists {
+				continue
+			}
+			if matchedByEarlierRoute(nonLiterals, cand) {
+				continue
+			}
+			if strings.HasSuffix(cand, "//") && matchedByEarlierRoute(trailingSlashLiterals, cand) {
+				continue
+			}
+			if item.match(cand) {
+				exact[cand] = item
+			}
+		}
+		if strings.HasSuffix(item.fullPattern, "/") {
+			trailingSlashLiterals = append(trailingSlashLiterals, item)
+		}
+	}
+	snap[method] = &methodRouteTable{
+		exact: exact,
+		items: items,
+	}
+	s.snapshot.Store(&snap)
 }
 
 func (s *routeRegistry) SetApiVersion(version string) {
@@ -197,6 +287,7 @@ func (s *routeRegistry) AddRoute(rt Route, filters ...MiddleWareHandler) {
 		s.checkDuplicateRoute(routeSlice, curApiVersion, rt)
 		item := newRouteItem(curApiVersion, rt, filters...)
 		*routeSlice = append(*routeSlice, item)
+		s.rebuildMethodSnapshotLocked(rt.Method())
 		return
 	}
 
@@ -204,6 +295,7 @@ func (s *routeRegistry) AddRoute(rt Route, filters ...MiddleWareHandler) {
 	routeSlice = &routeItemSlice{}
 	*routeSlice = append(*routeSlice, item)
 	s.routes[rt.Method()] = routeSlice
+	s.rebuildMethodSnapshotLocked(rt.Method())
 }
 
 func (s *routeRegistry) checkDuplicateRoute(routeSlice *routeItemSlice, curApiVersion string, rt Route) {
@@ -264,33 +356,30 @@ func (s *routeRegistry) removeRouteImpl(uriPattern, method string) {
 	newRoutes := append(routeItemSlice(nil), (*routeSlice)[:removeIndex]...)
 	newRoutes = append(newRoutes, (*routeSlice)[removeIndex+1:]...)
 	s.routes[method] = &newRoutes
+	s.rebuildMethodSnapshotLocked(method)
 }
 
 func (s *routeRegistry) Handle(ctx context.Context, res http.ResponseWriter, req *http.Request) {
-	var routeSlice routeItemSlice
-	func() {
-		s.routesLock.RLock()
-		defer s.routesLock.RUnlock()
-
-		slice, ok := s.routes[strings.ToUpper(req.Method)]
-		if ok {
-			routeSlice = (*slice)[:]
-		}
-	}()
-
-	// set default content-type = "application/json; charset=utf-8"
-	//res.Header().Set("Content-Type", "application/json; charset=utf-8")
-	var routeCtx RequestContext
-	for _, val := range routeSlice {
-		if val.match(req.URL.Path) {
-			routeCtx = NewRouteContext(ctx, val.middlewareList, val.route, res, req)
-			break
-		}
+	method := req.Method
+	if !isASCIIUpper(method) {
+		method = strings.ToUpper(method)
+	}
+	var table *methodRouteTable
+	if snap := s.snapshot.Load(); snap != nil {
+		table = (*snap)[method]
 	}
 
-	if routeCtx != nil {
-		routeCtx.Run()
-		return
+	if table != nil {
+		if val := table.exact[req.URL.Path]; val != nil {
+			NewRouteContext(ctx, val.middlewareList, val.route, res, req).Run()
+			return
+		}
+		for _, val := range table.items {
+			if val.match(req.URL.Path) {
+				NewRouteContext(ctx, val.middlewareList, val.route, res, req).Run()
+				return
+			}
+		}
 	}
 
 	http.NotFound(res, req)

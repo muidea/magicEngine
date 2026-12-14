@@ -186,3 +186,127 @@ func TestPatternFilter_Param(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteRegistry_StaticExactLookupAndTrailingSlash(t *testing.T) {
+	registry := NewRouteRegistry()
+	var called string
+	registry.AddHandler("/api/v1/apps/entity/value/filter", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		called = "no-slash"
+		w.WriteHeader(http.StatusOK)
+	})
+	registry.AddHandler("/api/v1/namespace/ingress/verify/", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		called = "with-slash"
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	for _, tc := range []struct {
+		path   string
+		status int
+		want   string
+	}{
+		{"/api/v1/apps/entity/value/filter", http.StatusOK, "no-slash"},
+		{"/api/v1/apps/entity/value/filter/", http.StatusOK, "no-slash"},
+		{"/api/v1/namespace/ingress/verify/", http.StatusNoContent, "with-slash"},
+		{"/api/v1/namespace/ingress/verify", http.StatusNotFound, ""},
+	} {
+		called = ""
+		req := httptest.NewRequest("get", tc.path, nil)
+		w := httptest.NewRecorder()
+		registry.Handle(context.Background(), NewResponseWriter(w), req)
+		if w.Code != tc.status || called != tc.want {
+			t.Fatalf("path %s: got status=%d called=%q, want status=%d called=%q", tc.path, w.Code, called, tc.status, tc.want)
+		}
+	}
+}
+
+func TestRouteRegistry_WildcardBeforeStaticPreservesPrecedence(t *testing.T) {
+	registry := NewRouteRegistry()
+	var winner string
+	registry.AddHandler("/api/v1/apps/:app", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		winner = "param"
+		w.WriteHeader(http.StatusOK)
+	})
+	registry.AddHandler("/api/v1/apps/status", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		winner = "static"
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/apps/status", nil)
+	w := httptest.NewRecorder()
+	registry.Handle(context.Background(), NewResponseWriter(w), req)
+	if winner != "param" {
+		t.Fatalf("got %q winner, want param precedence", winner)
+	}
+
+	reqSlash := httptest.NewRequest(http.MethodGet, "/api/v1/apps/status/", nil)
+	wSlash := httptest.NewRecorder()
+	registry.Handle(context.Background(), NewResponseWriter(wSlash), reqSlash)
+	if winner != "param" {
+		t.Fatalf("got %q winner for trailing slash, want param precedence", winner)
+	}
+
+	registry.AddHandler("/api/v1/apps/status/detail", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		winner = "detail-static"
+		w.WriteHeader(http.StatusOK)
+	})
+	wDetail := httptest.NewRecorder()
+	registry.Handle(context.Background(), NewResponseWriter(wDetail), httptest.NewRequest(http.MethodGet, "/api/v1/apps/status/detail", nil))
+	if winner != "detail-static" {
+		t.Fatalf("got %q winner for static detail, want detail-static", winner)
+	}
+}
+
+func TestRouteRegistry_DynamicRemoveAndConcurrentHandle(t *testing.T) {
+	registry := NewRouteRegistry()
+	registry.AddHandler("/api/v1/hot", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	registry.RemoveHandler("/api/v1/hot", GET)
+
+	w := httptest.NewRecorder()
+	registry.Handle(context.Background(), NewResponseWriter(w), httptest.NewRequest(http.MethodGet, "/api/v1/hot", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("removed static route returned %d, want 404", w.Code)
+	}
+
+	registry.AddHandler("/api/v1/steady", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				rec := httptest.NewRecorder()
+				registry.Handle(context.Background(), NewResponseWriter(rec), httptest.NewRequest(http.MethodGet, "/api/v1/steady", nil))
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			registry.AddHandler("/api/v1/ephemeral", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {})
+			registry.RemoveHandler("/api/v1/ephemeral", GET)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestRouteRegistry_LowercaseMethodLookupAfterLowercaseRemove(t *testing.T) {
+	registry := NewRouteRegistry()
+	var hitUpper bool
+	registry.AddHandler("/api/v1/target", GET, func(_ context.Context, w http.ResponseWriter, _ *http.Request) {
+		hitUpper = true
+		w.WriteHeader(http.StatusOK)
+	})
+	registry.AddHandler("/api/v1/temp", "get", func(_ context.Context, w http.ResponseWriter, _ *http.Request) {})
+	registry.RemoveHandler("/api/v1/temp", "get")
+
+	w := httptest.NewRecorder()
+	registry.Handle(context.Background(), NewResponseWriter(w), httptest.NewRequest("get", "/api/v1/target", nil))
+	if w.Code != http.StatusOK || !hitUpper {
+		t.Fatalf("lowercase request failed to hit GET route after lowercase remove: status=%d hit=%v", w.Code, hitUpper)
+	}
+}
