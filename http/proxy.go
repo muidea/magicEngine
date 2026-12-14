@@ -8,8 +8,40 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+const proxyCopyBufferSize = 32 * 1024
+
+type proxyByteBufferPool struct {
+	pool sync.Pool
+}
+
+var proxyBufferPool = &proxyByteBufferPool{
+	pool: sync.Pool{
+		New: func() any {
+			buf := make([]byte, proxyCopyBufferSize)
+			return &buf
+		},
+	},
+}
+
+func (p *proxyByteBufferPool) Get() []byte {
+	bufPtr, ok := p.pool.Get().(*[]byte)
+	if !ok || bufPtr == nil || len(*bufPtr) < proxyCopyBufferSize {
+		return make([]byte, proxyCopyBufferSize)
+	}
+	return (*bufPtr)[:proxyCopyBufferSize]
+}
+
+func (p *proxyByteBufferPool) Put(buf []byte) {
+	if cap(buf) < proxyCopyBufferSize {
+		return
+	}
+	pooled := buf[:proxyCopyBufferSize]
+	p.pool.Put(&pooled)
+}
 
 var (
 	initialDefaultTransport = http.DefaultTransport
@@ -64,8 +96,9 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 		req.URL.RawQuery = reqQuery.Encode()
 	}
 	return &httputil.ReverseProxy{
-		Director:  director,
-		Transport: sharedProxyTransport(),
+		Director:   director,
+		Transport:  sharedProxyTransport(),
+		BufferPool: proxyBufferPool,
 	}
 }
 
@@ -95,26 +128,11 @@ func (s *proxyRoute) Handler() RouteHandleFunc {
 	return s.proxyFun
 }
 
-func cloneQueryValues(values url.Values) url.Values {
-	if values == nil {
-		return url.Values{}
-	}
-
-	ret := make(url.Values, len(values))
-	for key, items := range values {
-		ret[key] = append([]string(nil), items...)
-	}
-	return ret
-}
-
 func applyProxyTarget(targetURI *url.URL, req *http.Request) *url.URL {
 	target := &url.URL{}
 	if targetURI != nil {
 		*target = *targetURI
 	}
-
-	targetQuery := cloneQueryValues(target.Query())
-	reqQuery := req.URL.Query()
 
 	dynamicTAG := req.Header.Get(DynamicTag)
 	dynamicValue := req.Header.Get(DynamicValue)
@@ -122,10 +140,18 @@ func applyProxyTarget(targetURI *url.URL, req *http.Request) *url.URL {
 		target.Path = strings.ReplaceAll(target.Path, dynamicTAG, dynamicValue)
 	}
 
-	for k, v := range reqQuery {
-		targetQuery[k] = append([]string(nil), v...)
+	switch {
+	case target.RawQuery == "":
+		target.RawQuery = req.URL.RawQuery
+	case req.URL.RawQuery == "":
+		// Preserve target.RawQuery as-is without parsing or re-encoding.
+	default:
+		targetQuery := target.Query()
+		for k, v := range req.URL.Query() {
+			targetQuery[k] = append([]string(nil), v...)
+		}
+		target.RawQuery = targetQuery.Encode()
 	}
-	target.RawQuery = targetQuery.Encode()
 	return target
 }
 
@@ -152,7 +178,8 @@ func ProxyHTTP(res http.ResponseWriter, req *http.Request, targetURL string, err
 	}
 
 	proxy := &httputil.ReverseProxy{
-		Transport: sharedProxyTransport(),
+		Transport:  sharedProxyTransport(),
+		BufferPool: proxyBufferPool,
 		Director: func(proxyReq *http.Request) {
 			proxyReq.URL.Scheme = target.Scheme
 			proxyReq.URL.Host = target.Host
@@ -209,7 +236,8 @@ func CreateProxyRoute(uriPattern, method, targetURL string, rewriteURL bool) Rou
 
 	if rewriteURL {
 		route.proxy = &httputil.ReverseProxy{
-			Transport: sharedProxyTransport(),
+			Transport:  sharedProxyTransport(),
+			BufferPool: proxyBufferPool,
 			Director: func(req *http.Request) {
 				target := route.applyTarget(req)
 				req.URL.Scheme = target.Scheme
@@ -223,7 +251,8 @@ func CreateProxyRoute(uriPattern, method, targetURL string, rewriteURL bool) Rou
 	}
 
 	route.proxy = &httputil.ReverseProxy{
-		Transport: sharedProxyTransport(),
+		Transport:  sharedProxyTransport(),
+		BufferPool: proxyBufferPool,
 		Director: func(req *http.Request) {
 			target := *targetURI
 			dynamicTAG := req.Header.Get(DynamicTag)

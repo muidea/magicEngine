@@ -174,4 +174,36 @@ func TestSharedProxyTransportHasHighIdlePerHostLimit(t *testing.T) {
 	if route.proxy == nil || route.proxy.Transport != defaultProxyTransport {
 		t.Fatalf("expected CreateProxyRoute to attach defaultProxyTransport, got %T", route.proxy.Transport)
 	}
+	if route.proxy.BufferPool != proxyBufferPool {
+		t.Fatalf("expected CreateProxyRoute to attach proxyBufferPool, got %T", route.proxy.BufferPool)
+	}
+}
+
+func TestApplyProxyTargetQueryFastPathsAndBufferPool(t *testing.T) {
+	buf := proxyBufferPool.Get()
+	if len(buf) != proxyCopyBufferSize {
+		t.Fatalf("buffer len = %d, want %d", len(buf), proxyCopyBufferSize)
+	}
+	proxyBufferPool.Put(buf)
+	proxyBufferPool.Put(make([]byte, 16)) // undersized buffer must be ignored safely
+
+	reqWithQuery := httptest.NewRequest(http.MethodGet, "http://example.com/proxy?runtime=2&shared=req", nil)
+	reqWithoutQuery := httptest.NewRequest(http.MethodGet, "http://example.com/proxy", nil)
+
+	routeNoTargetQuery := CreateProxyRoute("/proxy", http.MethodGet, "https://backend.example/target", true).(*proxyRoute)
+	if got := routeNoTargetQuery.applyTarget(reqWithQuery).RawQuery; got != "runtime=2&shared=req" {
+		t.Fatalf("target-empty raw query = %q, want %q", got, "runtime=2&shared=req")
+	}
+	if got := routeNoTargetQuery.applyTarget(reqWithoutQuery).RawQuery; got != "" {
+		t.Fatalf("both-empty raw query = %q, want empty", got)
+	}
+
+	routeWithTargetQuery := CreateProxyRoute("/proxy", http.MethodGet, "https://backend.example/target?fixed=1&shared=tgt", true).(*proxyRoute)
+	if got := routeWithTargetQuery.applyTarget(reqWithoutQuery).RawQuery; got != "fixed=1&shared=tgt" {
+		t.Fatalf("req-empty raw query = %q, want %q", got, "fixed=1&shared=tgt")
+	}
+	merged := routeWithTargetQuery.applyTarget(reqWithQuery).Query()
+	if merged.Get("fixed") != "1" || merged.Get("runtime") != "2" || merged.Get("shared") != "req" {
+		t.Fatalf("merged query = %v, want request param override", merged)
+	}
 }
