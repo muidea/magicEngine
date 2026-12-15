@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 )
 
 type RouteHandleFunc func(context.Context, http.ResponseWriter, *http.Request)
@@ -26,29 +27,40 @@ func (s *anonymousMiddleWareHandler) MiddleWareHandle(ctx RequestContext, res ht
 type MiddleWareChains interface {
 	Append(handler MiddleWareHandler)
 
+	// GetHandlers returns a read-only shared snapshot of the registered
+	// middleware slice. Callers must not mutate elements of the returned slice.
 	GetHandlers() []MiddleWareHandleFunc
 }
 
 type chainsImpl struct {
 	handlers    []MiddleWareHandleFunc
-	handlesLock sync.RWMutex
+	snapshot    atomic.Pointer[[]MiddleWareHandleFunc]
+	handlesLock sync.Mutex
 }
 
 // NewMiddleWareChains 新建MiddleWareChains
 func NewMiddleWareChains() MiddleWareChains {
-	return &chainsImpl{handlers: []MiddleWareHandleFunc{}}
+	c := &chainsImpl{handlers: []MiddleWareHandleFunc{}}
+	empty := []MiddleWareHandleFunc{}
+	c.snapshot.Store(&empty)
+	return c
 }
 
 func (s *chainsImpl) GetHandlers() []MiddleWareHandleFunc {
-	s.handlesLock.RLock()
-	defer s.handlesLock.RUnlock()
-
-	return s.handlers[:]
+	snap := s.snapshot.Load()
+	if snap == nil {
+		return nil
+	}
+	return *snap
 }
 
 func (s *chainsImpl) Append(handler MiddleWareHandler) {
 	s.handlesLock.Lock()
 	defer s.handlesLock.Unlock()
 
-	s.handlers = append(s.handlers, handler.MiddleWareHandle)
+	next := make([]MiddleWareHandleFunc, len(s.handlers)+1)
+	copy(next, s.handlers)
+	next[len(s.handlers)] = handler.MiddleWareHandle
+	s.handlers = next
+	s.snapshot.Store(&next)
 }

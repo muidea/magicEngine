@@ -36,17 +36,29 @@ func TestMiddlewareChains_ConcurrentAccess(t *testing.T) {
 	chains := NewMiddleWareChains()
 
 	done := make(chan bool)
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 16; i++ {
 		go func() {
 			handler := &testMiddlewareHandler{}
 			chains.Append(handler)
-			chains.GetHandlers()
+			snap := chains.GetHandlers()
+			if len(snap) == 0 {
+				t.Errorf("expected non-empty snapshot after Append")
+			}
+			done <- true
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		go func() {
+			_ = chains.GetHandlers()
 			done <- true
 		}()
 	}
 
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 32; i++ {
 		<-done
+	}
+	if len(chains.GetHandlers()) != 16 {
+		t.Fatalf("expected 16 handlers, got %d", len(chains.GetHandlers()))
 	}
 }
 

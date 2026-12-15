@@ -51,8 +51,8 @@ var (
 func newHighConcurrencyProxyTransport() *http.Transport {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		cloned := base.Clone()
-		cloned.MaxIdleConns = 256
-		cloned.MaxIdleConnsPerHost = 64
+		cloned.MaxIdleConns = 512
+		cloned.MaxIdleConnsPerHost = 256
 		cloned.IdleConnTimeout = 90 * time.Second
 		cloned.ForceAttemptHTTP2 = true
 		return cloned
@@ -64,12 +64,42 @@ func newHighConcurrencyProxyTransport() *http.Transport {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   64,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   256,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+}
+
+type proxyTargetContextKey struct{}
+
+type proxyCallState struct {
+	target       *url.URL
+	errorHandler ProxyErrorHandler
+}
+
+var sharedDynamicProxy = &httputil.ReverseProxy{
+	Transport:  defaultProxyTransport,
+	BufferPool: proxyBufferPool,
+	Director: func(proxyReq *http.Request) {
+		state, ok := proxyReq.Context().Value(proxyTargetContextKey{}).(proxyCallState)
+		if !ok || state.target == nil {
+			return
+		}
+		proxyReq.URL.Scheme = state.target.Scheme
+		proxyReq.URL.Host = state.target.Host
+		proxyReq.Host = state.target.Host
+		proxyReq.URL.Path = state.target.Path
+		proxyReq.URL.RawQuery = state.target.RawQuery
+	},
+	ErrorHandler: func(res http.ResponseWriter, req *http.Request, err error) {
+		if state, ok := req.Context().Value(proxyTargetContextKey{}).(proxyCallState); ok && state.errorHandler != nil {
+			state.errorHandler(res, req, err)
+			return
+		}
+		proxyErrorHandler(res, req, err)
+	},
 }
 
 func sharedProxyTransport() http.RoundTripper {
@@ -174,6 +204,15 @@ func ProxyHTTP(res http.ResponseWriter, req *http.Request, targetURL string, err
 	target := applyProxyTarget(targetURI, req)
 	if target.Hostname() == "" {
 		http.Redirect(res, req, target.String(), http.StatusSeeOther)
+		return nil
+	}
+
+	if http.DefaultTransport == initialDefaultTransport {
+		proxyReq := req.WithContext(context.WithValue(req.Context(), proxyTargetContextKey{}, proxyCallState{
+			target:       target,
+			errorHandler: errorHandler,
+		}))
+		sharedDynamicProxy.ServeHTTP(res, proxyReq)
 		return nil
 	}
 

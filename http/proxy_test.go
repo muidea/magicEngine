@@ -167,7 +167,7 @@ func TestProxyHTTPRejectsIllegalTarget(t *testing.T) {
 }
 
 func TestSharedProxyTransportHasHighIdlePerHostLimit(t *testing.T) {
-	if defaultProxyTransport == nil || defaultProxyTransport.MaxIdleConnsPerHost < 64 || defaultProxyTransport.MaxIdleConns < 256 {
+	if defaultProxyTransport == nil || defaultProxyTransport.MaxIdleConnsPerHost < 256 || defaultProxyTransport.MaxIdleConns < 512 {
 		t.Fatalf("unexpected defaultProxyTransport limits: %+v", defaultProxyTransport)
 	}
 	route := CreateProxyRoute("/proxy", http.MethodGet, "https://backend.example/target", true).(*proxyRoute)
@@ -176,6 +176,55 @@ func TestSharedProxyTransportHasHighIdlePerHostLimit(t *testing.T) {
 	}
 	if route.proxy.BufferPool != proxyBufferPool {
 		t.Fatalf("expected CreateProxyRoute to attach proxyBufferPool, got %T", route.proxy.BufferPool)
+	}
+}
+
+func TestProxyHTTPSharedDynamicProxyConcurrentAndCustomErrorHandler(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Got-XFF", r.Header.Get("X-Forwarded-For"))
+		_, _ = w.Write([]byte(r.URL.Path + "?" + r.URL.RawQuery))
+	}))
+	defer backend.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/proxy?req=1", nil)
+			req.Header.Set("X-Forwarded-For", "203.0.113.9")
+			req.Header.Set(DynamicTag, ":id")
+			req.Header.Set(DynamicValue, "99")
+			res := httptest.NewRecorder()
+			if err := ProxyHTTP(res, req, backend.URL+"/items/:id?fixed=2", nil); err != nil {
+				t.Errorf("concurrent ProxyHTTP %d failed: %v", idx, err)
+				return
+			}
+			if res.Code != http.StatusOK || res.Body.String() != "/items/99?fixed=2&req=1" && res.Body.String() != "/items/99?req=1&fixed=2" {
+				t.Errorf("unexpected response %d: code=%d body=%q", idx, res.Code, res.Body.String())
+			}
+			if !strings.Contains(res.Header().Get("X-Got-XFF"), "203.0.113.9") {
+				t.Errorf("expected X-Forwarded-For preserved, got %q", res.Header().Get("X-Got-XFF"))
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Closed backend must invoke per-call ErrorHandler cleanly via sharedDynamicProxy.
+	closedBackend := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedBackend.URL
+	closedBackend.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/fail", nil)
+	res := httptest.NewRecorder()
+	handled := false
+	err := ProxyHTTP(res, req, closedURL+"/items", func(w http.ResponseWriter, _ *http.Request, _ error) {
+		handled = true
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("custom-503"))
+	})
+	if err != nil || !handled || res.Code != http.StatusServiceUnavailable || res.Body.String() != "custom-503" {
+		t.Fatalf("expected custom errorHandler on sharedDynamicProxy, err=%v handled=%v code=%d body=%q", err, handled, res.Code, res.Body.String())
 	}
 }
 
